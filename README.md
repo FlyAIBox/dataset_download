@@ -71,6 +71,52 @@ MODELSCOPE_TOKEN=xxx
 
 配置文件中保留了用户名/密码占位符，但下载器不会自动提交明文密码。
 
+### Hugging Face 网络不可达处理
+
+若单数据集日志出现：
+
+```text
+ConnectError: [Errno 101] Network is unreachable
+LocalEntryNotFoundError: ... please check your internet connection and try again
+```
+
+这通常表示当前运行节点无法直接访问 Hugging Face，而不是目标数据集不存在。先在同一节点检查到 `huggingface.co:443` 的连通性：
+
+```bash
+python - <<'PY'
+import socket
+socket.create_connection(("huggingface.co", 443), timeout=10).close()
+print("ok")
+PY
+```
+
+下载器默认使用 Hugging Face 镜像：
+
+```bash
+HF_ENDPOINT=https://hf-mirror.com
+```
+
+也可以在启动命令中显式指定：
+
+```bash
+HF_ENDPOINT=https://hf-mirror.com \
+PYTHON_BIN="$PWD/.venv/bin/python" \
+DEST_DIR=/work/home/yiziqinx/ai4s/dataset \
+CONCURRENCY=2 \
+PER_REPO_WORKERS=8 \
+RESERVE_SPACE=100G \
+nohup bash ./run_dataset_download.sh > nohup_dataset_download_$(date +%Y%m%d_%H%M%S).log 2>&1 &
+```
+
+若仍不可达，请额外在 `download_config.env` 中配置单位提供的代理：
+
+```bash
+HTTPS_PROXY=http://<proxy-host>:<proxy-port>
+HTTP_PROXY=http://<proxy-host>:<proxy-port>
+```
+
+下载器会自动读取 `download_config.env` 并传给子进程。临时网络错误会在单个仓库内默认重试 2 次，退避间隔为 60 秒、120 秒；可用 `DOWNLOAD_RETRIES=0` 关闭，或调整 `DOWNLOAD_RETRIES` / `RETRY_BACKOFF`。
+
 ## 试运行（Dry Run）
 
 不实际下载，仅列出待下载任务并显示当前状态：
@@ -119,6 +165,7 @@ awk -F, 'NR==1 || $1=="dataset-055"' ai4s_datasets_manifest.csv > test_manifest_
 
 ```bash
 cd "/work/home/yiziqinx/ai4s/dataset_download"
+HF_ENDPOINT=https://hf-mirror.com \
 PYTHON_BIN="$PWD/.venv/bin/python" \
 DEST_DIR=/work/home/yiziqinx/ai4s/dataset \
 CONCURRENCY=2 \
@@ -133,6 +180,9 @@ nohup bash ./run_dataset_download.sh > nohup_dataset_download_$(date +%Y%m%d_%H%
 |----------|--------|------|
 | `CONCURRENCY` | `2` | 同时下载的数据集仓库数量 |
 | `PER_REPO_WORKERS` | `8` | 每个 Hugging Face 数据集仓库内部的并行 worker 数 |
+| `HF_ENDPOINT` | `https://hf-mirror.com` | Hugging Face 下载 endpoint，可通过环境变量或 `download_config.env` 覆盖 |
+| `DOWNLOAD_RETRIES` | `2` | 单个仓库遇到临时网络错误时的额外重试次数 |
+| `RETRY_BACKOFF` | `60` | 单个仓库重试的指数退避基准秒数 |
 | `RESERVE_SPACE` | `100G` | 磁盘剩余空间低于此阈值时，停止启动新任务并终止进行中的下载 |
 
 ## 进度查看与断点续传

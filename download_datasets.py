@@ -33,6 +33,48 @@ from typing import Dict, Iterable, List, Optional, Tuple
 DEFAULT_RESERVE = "100G"
 # 调度器打印进度的默认间隔（秒）
 DEFAULT_PROGRESS_INTERVAL = 30
+# Hugging Face 默认走镜像；如需直连，可在环境变量或 download_config.env 中覆盖
+DEFAULT_HF_ENDPOINT = "https://hf-mirror.com"
+# 单个仓库下载遇到临时网络错误时的默认重试次数
+DEFAULT_DOWNLOAD_RETRIES = 2
+# 单个仓库下载重试的指数退避基准秒数
+DEFAULT_RETRY_BACKOFF = 60
+
+TRANSIENT_ERROR_MARKERS = (
+    "network is unreachable",
+    "connecterror",
+    "connectionerror",
+    "connection refused",
+    "connection reset",
+    "connection aborted",
+    "connection timed out",
+    "readtimeout",
+    "timeout",
+    "temporary failure",
+    "temporarily unavailable",
+    "try again",
+    "max retries exceeded",
+    "502",
+    "503",
+    "504",
+    "429",
+    "incomplete read",
+)
+
+PERMANENT_ERROR_MARKERS = (
+    "401",
+    "403",
+    "unauthorized",
+    "forbidden",
+    "permission",
+    "gated",
+    "repository not found",
+    "repo not found",
+    "not a valid model identifier",
+    "not a valid dataset",
+    "no space left on device",
+    "disk quota exceeded",
+)
 
 
 def utcnow() -> str:
@@ -88,6 +130,17 @@ def ensure_dir(path: Path) -> Path:
     return path
 
 
+def exception_message(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}"
+
+
+def is_retryable_download_error(exc: BaseException) -> bool:
+    text = exception_message(exc).lower()
+    if any(marker in text for marker in PERMANENT_ERROR_MARKERS):
+        return False
+    return any(marker in text for marker in TRANSIENT_ERROR_MARKERS)
+
+
 def read_env_file(path: Optional[Path]) -> Dict[str, str]:
     # 从 .env 风格配置文件读取键值对（忽略空行与 # 注释行）
     values: Dict[str, str] = {}
@@ -113,6 +166,8 @@ def merged_env(config: Dict[str, str]) -> Dict[str, str]:
     for key, value in config.items():
         if value and key not in env:
             env[key] = value
+    if not env.get("HF_ENDPOINT"):
+        env["HF_ENDPOINT"] = DEFAULT_HF_ENDPOINT
     token_aliases = [
         ("HF_TOKEN", "HUGGINGFACE_HUB_TOKEN"),
         ("HUGGINGFACE_HUB_TOKEN", "HF_TOKEN"),
@@ -475,17 +530,46 @@ def child_download(args: argparse.Namespace) -> int:
     os.environ.update(merged_env(config))
     result_path = Path(args.result_json)
     started = utcnow()
+    max_attempts = max(1, int(args.download_retries) + 1)
     try:
-        print(f"[{started}] start {row['id']} {row.get('provider')} {row.get('repo_id')}")
+        print(f"[{started}] start {row['id']} {row.get('provider')} {row.get('repo_id')}", flush=True)
         provider = row.get("provider")
-        if provider == "huggingface":
-            downloaded_path = download_huggingface(row, Path(args.dest_dir), args.per_repo_workers)
-        elif provider == "modelscope":
-            downloaded_path = download_modelscope(row, Path(args.dest_dir))
-        elif provider == "github":
-            downloaded_path = download_github(row, Path(args.dest_dir))
-        else:
-            raise RuntimeError(f"Unsupported provider: {provider}")
+        downloaded_path = ""
+        for attempt in range(1, max_attempts + 1):
+            try:
+                if max_attempts > 1:
+                    print(
+                        f"[{utcnow()}] attempt {attempt}/{max_attempts} "
+                        f"{row['id']} {provider} {row.get('repo_id')}",
+                        flush=True,
+                    )
+                if provider == "huggingface":
+                    downloaded_path = download_huggingface(row, Path(args.dest_dir), args.per_repo_workers)
+                elif provider == "modelscope":
+                    downloaded_path = download_modelscope(row, Path(args.dest_dir))
+                elif provider == "github":
+                    downloaded_path = download_github(row, Path(args.dest_dir))
+                else:
+                    raise RuntimeError(f"Unsupported provider: {provider}")
+                break
+            except Exception as exc:
+                error = exception_message(exc)
+                retryable = is_retryable_download_error(exc)
+                if attempt < max_attempts and retryable:
+                    delay = max(0, int(args.retry_backoff)) * (2 ** (attempt - 1))
+                    print(error, file=sys.stderr, flush=True)
+                    traceback.print_exc()
+                    print(
+                        f"[{utcnow()}] retrying {row['id']} after transient error "
+                        f"in {delay}s",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise RuntimeError(
+                    f"failed after {attempt} attempt(s): {error}"
+                ) from exc
         result = {
             "id": row["id"],
             "ok": True,
@@ -498,7 +582,7 @@ def child_download(args: argparse.Namespace) -> int:
         print(f"[{result['finished_at']}] success {row['id']} -> {downloaded_path}")
         return 0
     except Exception as exc:
-        error = f"{type(exc).__name__}: {exc}"
+        error = exception_message(exc)
         print(error, file=sys.stderr, flush=True)
         traceback.print_exc()
         result = {
@@ -714,6 +798,10 @@ def scheduler(args: argparse.Namespace) -> int:
                     str(dest_dir),
                     "--per-repo-workers",
                     str(args.per_repo_workers),
+                    "--download-retries",
+                    str(args.download_retries),
+                    "--retry-backoff",
+                    str(args.retry_backoff),
                 ]
                 if config_path:
                     child_cmd.extend(["--config", str(config_path)])
@@ -774,6 +862,8 @@ def build_parser() -> argparse.ArgumentParser:
     child.add_argument("--dest-dir", required=True)
     child.add_argument("--config")
     child.add_argument("--per-repo-workers", type=int, default=8)
+    child.add_argument("--download-retries", type=int, default=DEFAULT_DOWNLOAD_RETRIES)
+    child.add_argument("--retry-backoff", type=int, default=DEFAULT_RETRY_BACKOFF)
 
     parser.add_argument("--manifest", default="ai4s_datasets_manifest.csv")
     parser.add_argument("--dest-dir", required=False, default="/work/home/yiziqinx/ai4s/dataset")
@@ -782,6 +872,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", default="./download_config.env")
     parser.add_argument("--concurrency", type=int, default=2)
     parser.add_argument("--per-repo-workers", type=int, default=8)
+    parser.add_argument("--download-retries", type=int, default=DEFAULT_DOWNLOAD_RETRIES)
+    parser.add_argument("--retry-backoff", type=int, default=DEFAULT_RETRY_BACKOFF)
     parser.add_argument("--reserve-space", default=DEFAULT_RESERVE)
     parser.add_argument("--start-buffer", default="5G")
     parser.add_argument("--progress-interval", type=int, default=DEFAULT_PROGRESS_INTERVAL)
@@ -805,6 +897,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.error("--concurrency must be >= 1")
     if args.per_repo_workers < 1:
         parser.error("--per-repo-workers must be >= 1")
+    if args.download_retries < 0:
+        parser.error("--download-retries must be >= 0")
+    if args.retry_backoff < 0:
+        parser.error("--retry-backoff must be >= 0")
     return scheduler(args)
 
 

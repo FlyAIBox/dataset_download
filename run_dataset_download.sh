@@ -25,6 +25,8 @@ STATE_DIR="${STATE_DIR:-$DEST_DIR/_download_state}"
 CONFIG_FILE="${CONFIG_FILE:-$HERE/download_config.env}"
 CONCURRENCY="${CONCURRENCY:-2}"
 PER_REPO_WORKERS="${PER_REPO_WORKERS:-8}"
+DOWNLOAD_RETRIES="${DOWNLOAD_RETRIES:-2}"
+RETRY_BACKOFF="${RETRY_BACKOFF:-60}"
 RESERVE_SPACE="${RESERVE_SPACE:-100G}"
 PROGRESS_INTERVAL="${PROGRESS_INTERVAL:-30}"
 
@@ -35,6 +37,8 @@ exec "$PYTHON_BIN" "$HERE/download_datasets.py" \
   --config "$CONFIG_FILE" \
   --concurrency "$CONCURRENCY" \
   --per-repo-workers "$PER_REPO_WORKERS" \
+  --download-retries "$DOWNLOAD_RETRIES" \
+  --retry-backoff "$RETRY_BACKOFF" \
   --reserve-space "$RESERVE_SPACE" \
   --progress-interval "$PROGRESS_INTERVAL" \
   "$@"
